@@ -81,7 +81,7 @@ async function load() {
     if (editing[c.ruid]) { box.appendChild(editing[c.ruid]); continue; }
     const el = document.createElement("div");
     el.className = "card";
-    const state = c.busy ? '<span class="meta">rendering…</span>'
+    const state = c.busy ? `<span class="meta">rendering… ${esc(describe(c.progress))}</span>`
       : (c.ruid in pending) ? '<span class="meta">saving…</span>'
       : c.error ? `<span class="err">${esc(c.error)}</span>`
       : c.rendered ? `<span class="meta"><span class="ok">✓</span> ${esc(c.videos)} chapters, ${fmtBytes(c.bytes)}, rendered ${esc(c.rendered).replace("T", " ")}</span>`
@@ -95,13 +95,22 @@ async function load() {
       <form data-uid="${esc(c.uid)}" data-ruid="${esc(c.ruid)}">
         <input type="text" name="name" placeholder="Name" maxlength="80" value="${esc(c.name || "")}">
         <input type="url" name="url" placeholder="https://youtube.com/playlist?list=…" value="${esc(c.url || "")}" required>
-        <button class="primary" type="submit">${c.url ? "Save" : "Assign"}</button>
+        <button class="primary" type="submit" disabled>${c.url ? "Save" : "Assign"}</button>
         ${c.url ? `<button type="button" data-render="${esc(c.ruid)}" ${c.busy ? "disabled" : ""}>Render again</button>` : ""}
         ${c.url ? `<button type="button" data-clear="${esc(c.ruid)}">Remove</button>` : ""}
       </form>`;
     box.appendChild(el);
   }
 }
+
+function describe(p) {
+  if (!p) return "";
+  if (p.stage === "downloading") return `downloading ${p.done} of ${p.total}`;
+  if (p.stage === "packing") return "packing the audio";
+  if (p.stage === "uploading") return "uploading to TeddyCloud";
+  return "";
+}
+const dirty = f => [...f.querySelectorAll("input")].some(i => i.value !== i.defaultValue);
 
 // The whole mapping, as the page wants it, plus any "render again" asks.
 async function send(change) {
@@ -129,12 +138,18 @@ function statusUid(ruid) {
   const f = document.querySelector(`form[data-ruid="${ruid}"]`);
   return f ? f.dataset.uid : null;
 }
+// Save only lights up once something differs from what is saved.
+document.addEventListener("input", e => {
+  const f = e.target.closest("form");
+  if (f) f.querySelector("button[type=submit]").disabled = !dirty(f);
+});
 document.addEventListener("submit", e => {
   e.preventDefault();
   const f = e.target;
   const url = f.url.value.trim(), name = f.name.value.trim();
   const now = status.cards[f.dataset.ruid] || {};
   for (const i of f.querySelectorAll("input")) i.defaultValue = i.value; // saved: no longer being edited
+  f.querySelector("button[type=submit]").disabled = true;
   if (now.url === url && (now.name || "") === name) return; // nothing changed
   send({ uid: f.dataset.uid, ruid: f.dataset.ruid, url, name });
 });

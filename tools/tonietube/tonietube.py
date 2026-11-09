@@ -188,17 +188,24 @@ def list_videos(url):
     return info.get("title") or url, ids
 
 
-def download_audio(url, dest):
-    """Download every video's audio as Opus into dest, numbered in playlist order."""
-    run(
-        [
-            "yt-dlp", "-q", "--no-warnings", "--ignore-errors",
-            "-f", "bestaudio", "-x", "--audio-format", "opus",
-            "-o", os.path.join(dest, "%(playlist_index|1)03d [%(id)s].%(ext)s"),
-            "--",
-            url,
-        ]
-    )
+def download_audio(url, dest, on_file=None):
+    """Download every video's audio as Opus into dest, numbered in playlist
+    order; on_file(n) is called as the n-th file lands."""
+    cmd = [
+        "yt-dlp", "-q", "--no-warnings", "--ignore-errors",
+        "-f", "bestaudio", "-x", "--audio-format", "opus",
+        "-o", os.path.join(dest, "%(playlist_index|1)03d [%(id)s].%(ext)s"),
+        "--print", "after_move:filepath",  # one line per finished video
+        "--",
+        url,
+    ]
+    log.debug("$ %s", " ".join(cmd))
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
+        for n, _line in enumerate(proc.stdout, 1):
+            if on_file:
+                on_file(n)
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
     files = sorted(f for f in os.listdir(dest) if f.endswith(".opus"))
     if not files:
         raise RuntimeError("no audio downloaded")
@@ -336,7 +343,7 @@ class TeddyCloud:
 # --- sync -----------------------------------------------------------------
 
 
-def sync_card(cfg, state, tc, rid, url, force, on_render=None):
+def sync_card(cfg, state, tc, rid, url, force, on_progress=None):
     title, ids = list_videos(url)
     fingerprint = hashlib.sha1("\n".join(ids).encode()).hexdigest()[:16]
     prev = state.get(rid)
@@ -344,20 +351,22 @@ def sync_card(cfg, state, tc, rid, url, force, on_render=None):
         log.debug("%s: %s unchanged (%d videos)", rid, title, len(ids))
         return
     log.info("%s: rendering %r (%d videos)", rid, title, len(ids))
-    if on_render:
-        on_render(rid)
+    progress = on_progress or (lambda *a: None)
+    progress(rid, "downloading", 0, len(ids))
 
     taf_name = f"{rid}.taf"
     lib_path = f"lib://{cfg['library_dir']}/{taf_name}"
     with tempfile.TemporaryDirectory(prefix="tonietube-") as tmp:
         audio_dir = os.path.join(tmp, "audio")
         os.mkdir(audio_dir)
-        files = download_audio(url, audio_dir)
+        files = download_audio(url, audio_dir, lambda n: progress(rid, "downloading", n, len(ids)))
         if len(files) < len(ids):
             log.warning("%s: %d of %d videos downloaded", rid, len(files), len(ids))
         taf = os.path.join(tmp, taf_name)
+        progress(rid, "packing")
         build_taf(audio_dir, taf, cfg["bitrate"])
         size = os.path.getsize(taf)
+        progress(rid, "uploading")
         tc.mkdir(cfg["library_dir"])
         tracks = tc.upload(taf, cfg["library_dir"])
     tc.assign(rid, lib_path)
@@ -377,13 +386,13 @@ def sync_card(cfg, state, tc, rid, url, force, on_render=None):
     log.info("%s: %r ready, %d chapters, %.1f MB", rid, title, len(files), size / 1e6)
 
 
-def sync_all(cfg, state, tc, force=False, only=None, on_render=None):
+def sync_all(cfg, state, tc, force=False, only=None, on_progress=None):
     for rid, card in cfg["cards"].items():
         url = card["url"]
         if only and rid not in only:
             continue
         try:
-            sync_card(cfg, state, tc, rid, url, force or (only is not None), on_render)
+            sync_card(cfg, state, tc, rid, url, force or (only is not None), on_progress)
             if "error" in state.get(rid):
                 state.set(rid, {k: v for k, v in state.get(rid).items() if k != "error"})
         except Exception as e:
@@ -403,7 +412,7 @@ class Service:
         self.wake = threading.Event()
         self.lock = threading.Lock()
         self.force = set()  # ruids to render again on the next pass
-        self.busy = None  # the ruid being rendered right now
+        self.busy = None  # {rid, stage, done, total} of the render under way
         self.applied_seq = None  # the page's last request we acted on
 
     def cfg(self):
@@ -422,13 +431,13 @@ class Service:
         with self.lock:
             only = None if (force_all or not self.force) else set(self.force)
             self.force.clear()
-        def rendering(rid):  # tell the page before the long part starts
-            self.busy = rid
+        def progress(rid, stage, done=None, total=None):  # the page follows along
+            self.busy = {"rid": rid, "stage": stage, "done": done, "total": total}
             self.publish(cfg, tc)
 
         if only:
-            sync_all(cfg, state, tc, only=only, on_render=rendering)
-        sync_all(cfg, state, tc, force=force_all, on_render=rendering)
+            sync_all(cfg, state, tc, only=only, on_progress=progress)
+        sync_all(cfg, state, tc, force=force_all, on_progress=progress)
         self.busy = None
         self.publish(cfg, tc)
         return cfg
@@ -449,7 +458,8 @@ class Service:
                 "bytes": known.get("bytes"),
                 "rendered": known.get("rendered"),
                 "error": known.get("error"),
-                "busy": self.busy == rid,
+                "busy": bool(self.busy) and self.busy["rid"] == rid,
+                "progress": self.busy if self.busy and self.busy["rid"] == rid else None,
             }
         return {"cards": cards, "written": time.strftime("%Y-%m-%dT%H:%M:%S")}
 
