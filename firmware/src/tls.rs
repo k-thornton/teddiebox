@@ -634,6 +634,52 @@ pub async fn freshness(
     Ok(answer)
 }
 
+/// Asks about every figure on the card in one request, as the stock box does
+/// after it connects, and calls `each` with the ones the server has changed.
+///
+/// Returns the status when it is not `200`.
+pub async fn freshness_many(
+    client: &Client,
+    stack: &Stack<'_>,
+    server: &str,
+    entries: &[(u64, u32)],
+    each: impl FnMut(u64),
+) -> Result<Option<u16>, Error> {
+    let mut name = [0u8; MAX_NAME];
+    let (_host, address, port) = resolve(stack, server, &mut name).await?;
+
+    let mut rx = [0u8; TCP_BUFFER];
+    let mut tx = [0u8; TCP_BUFFER];
+    let mut socket = connect(stack, address, port, &mut rx, &mut tx).await?;
+    socket.set_timeout(Some(IDLE_TIMEOUT));
+
+    let mut session = Session::new(
+        client.tls,
+        socket,
+        &SessionConfig::Client(client_config(client.credentials())),
+    )
+    .map_err(Error::Handshake)?;
+    client.handshake(&mut session).await?;
+
+    // 60 entries of 16 bytes plus the head; the answer lists at most as many
+    // 8-byte identifiers plus a few settings.
+    let mut request = [0u8; 1280];
+    let mut buf = [0u8; 1536];
+    let mut wire = Reporting::new(&mut session);
+    let asked = teddiebox_cloud::freshness::check_many(
+        &mut wire,
+        server,
+        entries,
+        &mut request,
+        &mut buf,
+        each,
+    )
+    .await;
+    let answer = asked.map_err(|e| wire.explain(e))?;
+    let _ = session.close().await;
+    Ok(answer)
+}
+
 /// What to download, and the token that authorises it.
 ///
 /// A struct rather than separate parameters, so they cannot be swapped by

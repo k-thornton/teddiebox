@@ -211,6 +211,168 @@ pub async fn check<T: Read + Write>(
     })
 }
 
+/// How many figures one whole-card question carries. The stock box asks 60
+/// at a time; a card with more is asked about the first ones only.
+pub const MAX_BATCH: usize = 60;
+
+/// Writes the request that asks about every figure on the card at once, as
+/// the stock box does after it connects: one `TonieFCInfo` per entry
+/// (`ruid`, `audio_id`).
+pub fn build_freshness_check_many(
+    server: &str,
+    entries: &[(u64, u32)],
+    out: &mut [u8],
+) -> Result<usize, CloudError> {
+    let entries = &entries[..entries.len().min(MAX_BATCH)];
+    let length = entries.len() * BODY_LEN;
+    let mut buf = SliceWriter { out, used: 0 };
+    write!(
+        buf,
+        "POST {FRESHNESS_PATH} HTTP/1.1\r\nHost: {server}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: {length}\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .map_err(|_| CloudError::RequestTooLong)?;
+    let mut used = buf.used;
+    if used + length > out.len() {
+        return Err(CloudError::RequestTooLong);
+    }
+    for &(ruid, audio_id) in entries {
+        out[used..used + BODY_LEN].copy_from_slice(&encode_body(ruid, audio_id));
+        used += BODY_LEN;
+    }
+    Ok(used)
+}
+
+/// Calls `each` with every figure the response marks as changed.
+pub fn for_each_marked(body: &[u8], mut each: impl FnMut(u64)) -> Result<(), CloudError> {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let key = read_varint(body, &mut pos).ok_or(CloudError::MalformedResponse)?;
+        match (key >> 3, key & 0x07) {
+            (1, 1) => {
+                let uid = take(body, &mut pos, 8).ok_or(CloudError::MalformedResponse)?;
+                each(u64::from_be_bytes(uid.try_into().unwrap_or_default()));
+            }
+            (1, 2) => {
+                let len = read_varint(body, &mut pos).ok_or(CloudError::MalformedResponse)?;
+                let packed =
+                    take(body, &mut pos, len as usize).ok_or(CloudError::MalformedResponse)?;
+                if packed.len() % 8 != 0 {
+                    return Err(CloudError::MalformedResponse);
+                }
+                for uid in packed.chunks_exact(8) {
+                    each(u64::from_be_bytes(uid.try_into().unwrap_or_default()));
+                }
+            }
+            (_, 0) => {
+                read_varint(body, &mut pos).ok_or(CloudError::MalformedResponse)?;
+            }
+            (_, 1) => {
+                take(body, &mut pos, 8).ok_or(CloudError::MalformedResponse)?;
+            }
+            (_, 2) => {
+                let len = read_varint(body, &mut pos).ok_or(CloudError::MalformedResponse)?;
+                take(body, &mut pos, len as usize).ok_or(CloudError::MalformedResponse)?;
+            }
+            (_, 5) => {
+                take(body, &mut pos, 4).ok_or(CloudError::MalformedResponse)?;
+            }
+            _ => return Err(CloudError::MalformedResponse),
+        }
+    }
+    Ok(())
+}
+
+/// Asks about every figure on the card at once and calls `each` with the
+/// ones whose story the server holds differently.
+///
+/// Returns the status when it is not `200`: nothing is contradicted then.
+/// `request` must hold the head plus 16 bytes per entry; `buf` the response.
+pub async fn check_many<T: Read + Write>(
+    transport: &mut T,
+    server: &str,
+    entries: &[(u64, u32)],
+    request: &mut [u8],
+    buf: &mut [u8],
+    each: impl FnMut(u64),
+) -> Result<Option<u16>, CloudError> {
+    let n = build_freshness_check_many(server, entries, request)?;
+    transport
+        .write_all(&request[..n])
+        .await
+        .map_err(|_| CloudError::Transport)?;
+    transport.flush().await.map_err(|_| CloudError::Transport)?;
+
+    let (head, body_at, received) = read_head(transport, buf).await?;
+    if head.status != 200 {
+        return Ok(Some(head.status));
+    }
+    let length = head.content_length.ok_or(CloudError::LengthRequired)? as usize;
+    let end = body_at
+        .checked_add(length)
+        .filter(|&end| end <= buf.len())
+        .ok_or(CloudError::ResponseTooLong)?;
+    let mut have = received.min(end);
+    while have < end {
+        let n = transport
+            .read(&mut buf[have..end])
+            .await
+            .map_err(|_| CloudError::Transport)?;
+        if n == 0 {
+            return Err(CloudError::BodyTruncated);
+        }
+        have += n;
+    }
+    for_each_marked(&buf[body_at..end], each)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_body_is_one_stock_entry_per_figure() {
+        // Given
+        let entries = [(0x59756F20500304E0, 0x1AF0_F5B0), (0xE35B8B2A530104E0, 7)];
+        let mut out = [0u8; 512];
+
+        // When
+        let n = build_freshness_check_many("nixos:443", &entries, &mut out).unwrap();
+
+        // Then: the head announces both entries, and each matches the
+        // one-figure encoding
+        let body = &out[n - 2 * BODY_LEN..n];
+        assert_eq!(&body[..BODY_LEN], &encode_body(entries[0].0, entries[0].1));
+        assert_eq!(&body[BODY_LEN..], &encode_body(entries[1].0, entries[1].1));
+        let head = core::str::from_utf8(&out[..n - 2 * BODY_LEN]).unwrap();
+        assert!(head.contains("Content-Length: 32\r\n"));
+        assert!(!head.contains("Authorization"));
+    }
+
+    #[test]
+    fn marked_figures_are_read_packed_and_not() {
+        // Given: one unpacked uid, then two packed, then a settings varint
+        let a = 0x59756F20500304E0u64;
+        let b = 0xE35B8B2A530104E0u64;
+        let mut body = heapless::Vec::<u8, 64>::new();
+        body.push(0x09).unwrap();
+        body.extend_from_slice(&a.to_be_bytes()).unwrap();
+        body.extend_from_slice(&[0x0A, 16]).unwrap();
+        body.extend_from_slice(&b.to_be_bytes()).unwrap();
+        body.extend_from_slice(&a.to_be_bytes()).unwrap();
+        body.extend_from_slice(&[0x10, 0x05]).unwrap();
+
+        // When
+        let mut seen = heapless::Vec::<u64, 4>::new();
+        for_each_marked(&body, |uid| seen.push(uid).unwrap()).unwrap();
+
+        // Then
+        assert_eq!(seen.as_slice(), &[a, b, a]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

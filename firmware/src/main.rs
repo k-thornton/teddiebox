@@ -288,14 +288,24 @@ fn answer_waiting() -> bool {
     critical_section::with(|cs| PROBE_ANSWER.borrow_ref(cs).is_some())
 }
 
-/// The downloaded file the server has contradicted, as `<dir>/<file>`, if any.
+/// The stories the server has contradicted, as `<dir>/<file>`.
 ///
-/// Set by a probe that finds the cached copy out of date, and taken by the
-/// download that replaces it. One value, so the path is always read and
-/// cleared whole. The old story stays playable until that download starts
-/// writing, so a failed download does not lose it.
-static STALE: CsMutex<RefCell<Option<teddiebox_download::ContentPath>>> =
-    CsMutex::new(RefCell::new(None));
+/// Set by the whole-card check after connecting (as the stock box does) and
+/// by a probe after a story plays; each is taken by the download that
+/// replaces it. The old story stays playable until that download starts
+/// writing, so a failed download does not lose it. A full set drops new
+/// marks; the after-play probe still catches those figures.
+static STALE: CsMutex<RefCell<teddiebox_core::heapless::Vec<teddiebox_download::ContentPath, 16>>> =
+    CsMutex::new(RefCell::new(teddiebox_core::heapless::Vec::new()));
+
+fn mark_stale(path: teddiebox_download::ContentPath) {
+    critical_section::with(|cs| {
+        let mut stale = STALE.borrow_ref_mut(cs);
+        if !stale.contains(&path) {
+            let _ = stale.push(path);
+        }
+    });
+}
 
 /// Whether this cache entry is the one a probe has just contradicted.
 ///
@@ -308,11 +318,13 @@ fn take_stale(dir: u32, file: u32) -> bool {
     };
     critical_section::with(|cs| {
         let mut stale = STALE.borrow_ref_mut(cs);
-        if *stale != Some(path) {
-            return false;
+        match stale.iter().position(|p| *p == path) {
+            Some(at) => {
+                stale.swap_remove(at);
+                true
+            }
+            None => false,
         }
-        *stale = None;
-        true
     })
 }
 
@@ -329,7 +341,7 @@ pub(crate) fn marked_stale(dir: u32, file: u32) -> bool {
         directory: dir,
         file,
     };
-    critical_section::with(|cs| *STALE.borrow_ref(cs) == Some(path))
+    critical_section::with(|cs| STALE.borrow_ref(cs).contains(&path))
 }
 
 /// The question the box is waiting on the server for, if any.
@@ -457,10 +469,176 @@ fn freshness_of(answer: teddiebox_download::Answer, tag: TagUid) -> Freshness {
             );
             // Read by the download the reducer is about to request.
             let path = teddiebox_download::content_path(tag.0);
-            critical_section::with(|cs| *STALE.borrow_ref_mut(cs) = Some(path));
+            mark_stale(path);
             Freshness::Stale
         }
         teddiebox_download::Answer::Nothing => Freshness::Current,
+    }
+}
+
+/// The whole-card freshness check the stock box runs after it connects.
+///
+/// The media task lists the card's stories and asks for the check with the
+/// priming connection after boot; the net task asks the server and fills in
+/// the changed ones; the media task then marks them stale, so each figure's
+/// next placement downloads its new story. Like stock, the plate is not read
+/// while the check runs, so a figure placed meanwhile waits for the answer
+/// instead of playing the old story.
+struct CardSync {
+    /// `(ruid, audio_id)` of every story on the card.
+    entries: teddiebox_core::heapless::Vec<(u64, u32), { teddiebox_cloud::freshness::MAX_BATCH }>,
+    /// The ones the server has changed.
+    marked: teddiebox_core::heapless::Vec<u64, { teddiebox_cloud::freshness::MAX_BATCH }>,
+    phase: SyncPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncPhase {
+    Idle,
+    /// Waiting for the net task, since this many ms after boot.
+    Asking(u64),
+    /// The net task is done; `true` if the server answered.
+    Answered(bool),
+}
+
+static CARD_SYNC: CsMutex<RefCell<CardSync>> = CsMutex::new(RefCell::new(CardSync {
+    entries: teddiebox_core::heapless::Vec::new(),
+    marked: teddiebox_core::heapless::Vec::new(),
+    phase: SyncPhase::Idle,
+}));
+
+/// How long the plate waits for the check before reading figures again,
+/// when the network is slow or absent.
+const SYNC_PATIENCE_MS: u64 = 10_000;
+
+/// Lists the card's stories for the check and pauses the plate. Called by
+/// the media task, which owns the card, just before it asks for priming.
+fn begin_card_sync(card: &storage::Mounted) {
+    let mut entries = teddiebox_core::heapless::Vec::new();
+    card.for_each_content(|directory, file| {
+        // A figure's story: the file name ends in the `04E0` every tag uid
+        // ends with; system sounds are numbered from zero.
+        if file & 0xFFFF != 0x04E0 {
+            return;
+        }
+        let Ok((handle, _size)) = card.open_content(directory, file) else {
+            return;
+        };
+        let mut head = [0u8; 64];
+        let read = card.read(handle, &mut head);
+        card.close_file(handle);
+        if let Some(audio_id) = read
+            .ok()
+            .and_then(|n| teddiebox_taf::TonieHeader::audio_id_in(&head[..n]))
+        {
+            let _ = entries.push(((u64::from(directory) << 32) | u64::from(file), audio_id));
+        }
+    });
+    esp_println::println!("teddiebox: sync {} stories on the card to check", entries.len());
+    if entries.is_empty() {
+        return;
+    }
+    critical_section::with(|cs| {
+        let mut sync = CARD_SYNC.borrow_ref_mut(cs);
+        sync.entries = entries;
+        sync.marked.clear();
+        sync.phase = SyncPhase::Asking(Instant::now().as_millis());
+    });
+    nfc::PLATE_POLLING.store(false, Ordering::Relaxed);
+}
+
+/// Runs the check if one is waiting. Called by the net task while connected.
+async fn card_sync_while_connected(
+    tls: &tls::Client,
+    stack: &embassy_net::Stack<'_>,
+    config: &Config,
+) {
+    let entries = critical_section::with(|cs| {
+        let sync = CARD_SYNC.borrow_ref(cs);
+        matches!(sync.phase, SyncPhase::Asking(_)).then(|| sync.entries.clone())
+    });
+    let Some(entries) = entries else {
+        return;
+    };
+    let started = Instant::now();
+    let mut marked = teddiebox_core::heapless::Vec::<u64, { teddiebox_cloud::freshness::MAX_BATCH }>::new();
+    let answer = tls::freshness_many(tls, stack, &config.server, &entries, |ruid| {
+        let _ = marked.push(ruid);
+    })
+    .await;
+    let ok = match answer {
+        Ok(None) => {
+            esp_println::println!(
+                "teddiebox: sync {} of {} stories changed on the server ({} ms)",
+                marked.len(),
+                entries.len(),
+                started.elapsed().as_millis()
+            );
+            true
+        }
+        Ok(Some(status)) => {
+            esp_println::println!("teddiebox: sync the server answered {status}");
+            false
+        }
+        Err(e) => {
+            esp_println::println!("teddiebox: sync failed — {e:?}");
+            false
+        }
+    };
+    critical_section::with(|cs| {
+        let mut sync = CARD_SYNC.borrow_ref_mut(cs);
+        sync.marked = marked;
+        sync.phase = SyncPhase::Answered(ok);
+    });
+}
+
+/// Ends a check that could not run (no network): the plate reads again.
+fn card_sync_gave_up() {
+    critical_section::with(|cs| {
+        let mut sync = CARD_SYNC.borrow_ref_mut(cs);
+        if matches!(sync.phase, SyncPhase::Asking(_)) {
+            sync.phase = SyncPhase::Answered(false);
+        }
+    });
+}
+
+/// Takes the check's answer, in the media task: marks the changed stories
+/// stale and lets the plate read again. The first answered check since boot
+/// plays "ready", as stock does.
+fn settle_card_sync(readied: &mut bool) {
+    let now = Instant::now().as_millis();
+    let done = critical_section::with(|cs| {
+        let mut sync = CARD_SYNC.borrow_ref_mut(cs);
+        match sync.phase {
+            SyncPhase::Asking(since) if now.saturating_sub(since) > SYNC_PATIENCE_MS => {
+                esp_println::println!("teddiebox: sync no answer in time — reading figures again");
+                sync.phase = SyncPhase::Idle;
+                Some(false)
+            }
+            SyncPhase::Answered(ok) => {
+                for &ruid in &sync.marked {
+                    let path = teddiebox_download::ContentPath {
+                        directory: (ruid >> 32) as u32,
+                        file: ruid as u32,
+                    };
+                    esp_println::println!(
+                        "teddiebox: sync {ruid:016X} has changed — fetching it on the next placement"
+                    );
+                    mark_stale(path);
+                }
+                sync.phase = SyncPhase::Idle;
+                Some(ok)
+            }
+            _ => None,
+        }
+    });
+    let Some(ok) = done else {
+        return;
+    };
+    nfc::PLATE_POLLING.store(true, Ordering::Relaxed);
+    if ok && !*readied {
+        *readied = true;
+        SOUND_REQUEST.store(Sound::Ready.file(), Ordering::Relaxed);
     }
 }
 
@@ -532,6 +710,17 @@ impl ContentSink for CardFile<'_> {
 /// A megabyte is little to lose on a resume, and few enough flushes not to
 /// wear the card.
 const FLUSH_EVERY: u32 = 1 << 20;
+
+/// The most one pass of [`service_download`] moves onto the card while a
+/// story plays. That pass runs inside the playback loop, so its length is a
+/// gap in the audio. The network refills the pipe from the other core while
+/// it drains, so without a limit one pass can run on for tens of kilobytes.
+/// At one pass per decoded frame (50 a second), 4 KB still allows 200 KB/s.
+const DRAIN_WHILE_PLAYING: usize = 4096;
+
+/// The longest single write of a pass, in microseconds, since playback last
+/// read it: tells a slow block write or flush apart from many quick ones.
+pub(crate) static LONGEST_CARD_WRITE_US: AtomicU32 = AtomicU32::new(0);
 
 /// Reads what the card already has of `path`, for the producer.
 ///
@@ -722,16 +911,26 @@ fn service_download(card: Option<&storage::Mounted>, write: &mut Option<CacheWri
     let mut buf = [0u8; 512];
     let mut failed = None;
     let mut drained = false;
-    loop {
+    let limit = if PLAYING.load(Ordering::Relaxed) {
+        DRAIN_WHILE_PLAYING
+    } else {
+        usize::MAX
+    };
+    let mut moved = 0usize;
+    while moved < limit {
         let taken = critical_section::with(|cs| DOWNLOAD_PIPE.borrow_ref_mut(cs).read(&mut buf));
         if taken == 0 {
             break;
         }
         drained = true;
+        moved += taken;
         if dropping {
             continue;
         }
-        if let Err(reason) = active.writer.write(&mut sink, &buf[..taken]) {
+        let started = Instant::now();
+        let wrote = active.writer.write(&mut sink, &buf[..taken]);
+        LONGEST_CARD_WRITE_US.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
+        if let Err(reason) = wrote {
             failed = Some(reason);
             break;
         }
@@ -1928,7 +2127,12 @@ async fn play_taf_story(
 /// Asks the net task to prime the connection once, the first time after the jingle that no figure is placed
 /// on the box. A figure already on the box does this work
 /// itself, and one placed during priming uses the same connection.
-fn maybe_prime_net(primed: &mut bool, configured: bool, placed: &Placed) {
+fn maybe_prime_net(
+    primed: &mut bool,
+    configured: bool,
+    placed: &Placed,
+    card: Option<&storage::Mounted>,
+) {
     if *primed
         || !configured
         || placed.figure().is_some()
@@ -1951,6 +2155,9 @@ fn maybe_prime_net(primed: &mut bool, configured: bool, placed: &Placed) {
         .is_ok()
     {
         esp_println::println!("teddiebox: net priming the connection for the first figure");
+        if let Some(card) = card {
+            begin_card_sync(card);
+        }
     }
 }
 
@@ -2184,6 +2391,8 @@ async fn media(
     // Whether this boot has asked the net task to prime the connection (see
     // `NET_PRIME`). Only tried once per boot.
     let mut primed = false;
+    // Whether "ready" has played after this boot's first card check.
+    let mut readied = false;
 
     loop {
         // Nothing to do for the rest of this power-on: see `PARKED`.
@@ -2199,7 +2408,8 @@ async fn media(
         // the first network request in advance. A figure already on the box
         // does this work itself, and one placed during priming uses the same
         // connection.
-        maybe_prime_net(&mut primed, configured, &placed);
+        maybe_prime_net(&mut primed, configured, &placed, card.as_ref());
+        settle_card_sync(&mut readied);
 
         // Every pass, not only when a figure moved: ear presses are
         // independent of the box.
@@ -2349,6 +2559,8 @@ async fn prime_while_connected(
     if let Some(update_url) = &config.update_url {
         update::check(tls, stack, update_url).await;
     }
+    // Stock order: connect, update check, then the card check.
+    card_sync_while_connected(tls, stack, config).await;
 }
 
 /// Probes whether TLS works at all, if there's a context to try it with.
@@ -2963,6 +3175,9 @@ async fn net(
                         Ordering::Relaxed,
                     );
                 }
+                // Answered already if it ran; if the network never came up,
+                // this lets the plate read again at once.
+                card_sync_gave_up();
             }
             // These are served inside `bring_up` while connected; reaching
             // them here means the network is down.

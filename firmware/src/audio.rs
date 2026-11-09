@@ -762,9 +762,10 @@ fn log_progress(
         longest_gap_us / 1000
     );
     esp_println::println!(
-        "teddiebox: taf   longest attend {} ms (download to card), longest yield {} ms (other tasks)",
+        "teddiebox: taf   longest attend {} ms (download to card), longest yield {} ms (other tasks), longest card write {} ms",
         longest_attend_us / 1000,
-        longest_yield_us / 1000
+        longest_yield_us / 1000,
+        crate::LONGEST_CARD_WRITE_US.load(Ordering::Relaxed) / 1000
     );
     esp_println::println!(
         "teddiebox: taf   of that, card reads {}% and decode {}%",

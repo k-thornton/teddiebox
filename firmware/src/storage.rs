@@ -482,6 +482,44 @@ impl Mounted {
         found
     }
 
+    /// Calls `each` with every figure's story under `CONTENT/`, as
+    /// `(directory, file)`: an 8-hex-digit folder holding an 8-hex-digit file
+    /// with no extension. System sounds live there too; the caller tells them
+    /// apart by name.
+    pub fn for_each_content(&self, mut each: impl FnMut(u32, u32)) {
+        let Ok(content) = self.volumes.open_dir(self.root, TONIE_CONTENT_DIR) else {
+            return;
+        };
+        let hex = |name: &ShortFileName| -> Option<u32> {
+            if !name.extension().is_empty() {
+                return None;
+            }
+            let base = core::str::from_utf8(name.base_name()).ok()?;
+            (base.len() == 8)
+                .then(|| u32::from_str_radix(base, 16).ok())
+                .flatten()
+        };
+        let mut index = 0;
+        while let Some(entry) = nth_entry(&self.volumes, content, index) {
+            index += 1;
+            let Some(directory) = entry.is_dir.then(|| hex(&entry.name)).flatten() else {
+                continue;
+            };
+            let Ok(folder) = self.volumes.open_dir(content, entry.name) else {
+                continue;
+            };
+            let mut at = 0;
+            while let Some(file) = nth_entry(&self.volumes, folder, at) {
+                at += 1;
+                if let Some(name) = (!file.is_dir).then(|| hex(&file.name)).flatten() {
+                    each(directory, name);
+                }
+            }
+            let _ = self.volumes.close_dir(folder);
+        }
+        let _ = self.volumes.close_dir(content);
+    }
+
     /// Opens `CONTENT/<directory>/<file>`, the path the box keeps audio under.
     pub fn open_content(&self, directory: u32, file: u32) -> Result<(RawFile, u32), &'static str> {
         self.open_audio_under(TONIE_CONTENT_DIR, directory, file)
