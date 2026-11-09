@@ -2,7 +2,7 @@
 //!
 //! Shared by OTA, `identity::load` and `wifikey`.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use esp_bootloader_esp_idf::partitions::FlashStorage;
 
 /// The one flash handle, built on first use and kept for the life of the box.
@@ -12,20 +12,23 @@ use esp_bootloader_esp_idf::partitions::FlashStorage;
 /// flash access stays broken until a reboot. So it is created only once.
 static mut FLASH: Option<FlashStorage<'static>> = None;
 
-/// Whether the one handle is currently lent out.
+/// Which core holds the one handle: [`FREE`], or 1 + the core's number.
 ///
-/// This makes [`flash`] safe. Every caller runs on the one executor and none
-/// holds the handle across an `.await` (every function that borrows it is
-/// synchronous), so two borrows never overlap. If that ever changes, a second
-/// borrow panics instead of creating two `&mut` to the same peripheral.
-static LENT: AtomicBool = AtomicBool::new(false);
+/// This makes [`flash`] safe. No caller holds the handle across an `.await`
+/// (every function that borrows it is synchronous), so a borrow always ends
+/// soon. Callers run on both cores (the network task, which stores the Wi-Fi
+/// key and writes OTA images, is on the second), so a borrow from the other
+/// core waits for it. A second borrow from the same core could never be
+/// returned, so it panics instead of creating two `&mut` to the peripheral.
+static LENT: AtomicU8 = AtomicU8::new(FREE);
+const FREE: u8 = 0;
 
 /// The one flash handle, borrowed. Returns itself on drop.
 pub(crate) struct Flash(&'static mut FlashStorage<'static>);
 
 impl Drop for Flash {
     fn drop(&mut self) {
-        LENT.store(false, Ordering::Release);
+        LENT.store(FREE, Ordering::Release);
     }
 }
 
@@ -49,18 +52,28 @@ impl core::ops::DerefMut for Flash {
 /// OTA commands ([`crate::ota::status`], [`crate::ota::write_probe`],
 /// [`crate::ota::arm_boot`]), [`crate::identity::load`] and
 /// [`crate::wifikey::load`] at boot, and [`crate::wifikey`]'s store from the
-/// network task. All are synchronous, so each is done with the handle before
-/// another can ask for it.
+/// network task (on the second core). All are synchronous, so each is done
+/// with the handle soon; the other core waits for it.
 pub(crate) fn flash() -> Flash {
-    assert!(
-        !LENT.swap(true, Ordering::Acquire),
-        "the flash handle is already lent out"
-    );
-    // SAFETY: `LENT` was false and this thread has just set it, so no other
+    let me = 1 + esp_hal::system::Cpu::current() as u8;
+    loop {
+        match LENT.compare_exchange(FREE, me, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(holder) if holder == me => panic!("the flash handle is already lent out"),
+            Err(_) => core::hint::spin_loop(),
+        }
+    }
+    // SAFETY: `LENT` was free and this core has just claimed it, so no other
     // `&mut` to `FLASH` exists. It goes back to false only when the `Flash`
     // holding that reference is dropped.
     unsafe {
         let slot = &mut *core::ptr::addr_of_mut!(FLASH);
-        Flash(slot.get_or_insert_with(|| FlashStorage::new(esp_hal::peripherals::FLASH::steal())))
+        // With both cores running, esp-storage refuses every write unless told
+        // what to do with the other core: it may be executing from flash,
+        // which a write makes unreadable. Auto-park stalls it for the length
+        // of each write or erase.
+        Flash(slot.get_or_insert_with(|| {
+            FlashStorage::new(esp_hal::peripherals::FLASH::steal()).multicore_auto_park()
+        }))
     }
 }
