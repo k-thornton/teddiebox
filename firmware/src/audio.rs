@@ -731,6 +731,8 @@ fn log_progress(
     dma_available: usize,
     pending_len: usize,
     longest_gap_us: u64,
+    longest_attend_us: u64,
+    longest_yield_us: u64,
 ) {
     if !BENCH || last_log.elapsed() < LOG_EVERY {
         return;
@@ -758,6 +760,11 @@ fn log_progress(
         "teddiebox: taf   longest card read {} ms, longest loop gap {} ms",
         reads.longest_us / 1000,
         longest_gap_us / 1000
+    );
+    esp_println::println!(
+        "teddiebox: taf   longest attend {} ms (download to card), longest yield {} ms (other tasks)",
+        longest_attend_us / 1000,
+        longest_yield_us / 1000
     );
     esp_println::println!(
         "teddiebox: taf   of that, card reads {}% and decode {}%",
@@ -1098,6 +1105,11 @@ async fn play_taf_inner(
     // its queued descriptors before the loop adds another, so this is what
     // matters most.
     let mut longest_gap_us: u64 = 0;
+    // The two parts of a gap that are not this loop's own work: the caller's
+    // turn (which moves a download from the pipe onto the card) and the time
+    // other tasks hold the core after the yield.
+    let mut longest_attend_us: u64 = 0;
+    let mut longest_yield_us: u64 = 0;
     let mut last_pass = Instant::now();
     let mut stopped = false;
     // Set when a story downloading under it ran out of bytes.
@@ -1119,7 +1131,9 @@ async fn play_taf_inner(
         // The caller's turn, since this loop occupies the media task for the
         // whole story (for example to notice a lifted figure). Called before
         // the stop check, so its decision takes effect at once.
+        let attend_start = Instant::now();
         on_frame();
+        longest_attend_us = longest_attend_us.max(attend_start.elapsed().as_micros());
 
         if STOP.swap(false, Ordering::Relaxed) {
             stopped = true;
@@ -1226,9 +1240,13 @@ async fn play_taf_inner(
             transfer.available_bytes(),
             pending.len(),
             longest_gap_us,
+            longest_attend_us,
+            longest_yield_us,
         );
 
+        let yield_start = Instant::now();
         yield_now().await;
+        longest_yield_us = longest_yield_us.max(yield_start.elapsed().as_micros());
         longest_gap_us = longest_gap_us.max(last_pass.elapsed().as_micros());
         last_pass = Instant::now();
     }

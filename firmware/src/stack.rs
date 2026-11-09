@@ -11,6 +11,9 @@
 //! after `.bss` (between `_stack_end` and `_stack_start`). All embassy tasks
 //! on the thread-mode executor share it, so the figure is the worst case
 //! across all of them.
+//!
+//! The second core's stack, which the network task uses, is painted and
+//! measured the same way ([`paint_net`]); `report` prints both.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -109,6 +112,16 @@ pub fn high_water() -> Option<Used> {
 /// Used by the `stack` console command and by the setup portal (which never
 /// reaches the console loop), so both print the same text.
 pub fn report() {
+    match net_high_water() {
+        None => {}
+        Some(used) => esp_println::println!(
+            "teddiebox: net stack deepest {} of {} bytes, {} spare{}",
+            used.bytes,
+            used.total,
+            used.total.saturating_sub(used.bytes),
+            if used.exhausted { " — the paint is gone, so this is a floor" } else { "" }
+        ),
+    }
     match high_water() {
         None => esp_println::println!("teddiebox: stack was never painted"),
         Some(used) if used.exhausted => {
@@ -138,4 +151,51 @@ pub struct Used {
     /// The paint was gone everywhere it was applied, so `bytes` is a floor and
     /// not the answer.
     pub exhausted: bool,
+}
+
+/// Bytes at the bottom of the second core's stack that are not measured:
+/// esp-rtos and esp-hal put their guard words there.
+const NET_GUARD: usize = 256;
+
+/// The second core's stack, once painted: (lowest address, size).
+static NET_STACK: core::sync::atomic::AtomicUsize = AtomicUsize::new(0);
+static NET_STACK_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Fills the second core's stack with [`PAINT`] before that core starts.
+pub fn paint_net<const N: usize>(stack: &mut esp_hal::system::Stack<N>) {
+    let low = stack.mem.as_mut_ptr() as usize;
+    let mut at = low;
+    while at + 4 <= low + N {
+        // SAFETY: the stack is not in use yet (the core has not started) and
+        // this is its own memory, word-aligned (esp-hal aligns it to 16).
+        unsafe { (at as *mut u32).write_volatile(PAINT) };
+        at += 4;
+    }
+    NET_STACK_LEN.store(N, Ordering::Relaxed);
+    NET_STACK.store(low, Ordering::Relaxed);
+}
+
+/// The deepest point the second core's stack has reached.
+pub fn net_high_water() -> Option<Used> {
+    let low = NET_STACK.load(Ordering::Relaxed);
+    if low == 0 {
+        return None;
+    }
+    let total = NET_STACK_LEN.load(Ordering::Relaxed);
+    let high = low + total;
+    let start = low + NET_GUARD;
+    let mut at = start;
+    while at < high {
+        // SAFETY: within the painted stack. The other core may be writing
+        // here; a racing read only makes the figure one word off.
+        if unsafe { (at as *const u32).read_volatile() } != PAINT {
+            break;
+        }
+        at += 4;
+    }
+    Some(Used {
+        bytes: high - at,
+        total: total - NET_GUARD,
+        exhausted: at == start,
+    })
 }

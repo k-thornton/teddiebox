@@ -84,6 +84,23 @@ use crate::pins::BoardPins;
 /// dynamic TX buffers; mbedtls adds its record buffers and cipher contexts.
 const RADIO_HEAP: usize = 88 * 1024;
 
+/// The part of [`RADIO_HEAP`] placed in the memory the ESP-IDF bootloader
+/// used, which is free once the app runs and is otherwise unused (esp-hal's
+/// `dram2_seg`, about 72 KB on the S3). The rest stays in `.bss`, which the
+/// main stack shares; moving this part out gives the main stack that much
+/// more room.
+const RECLAIMED_HEAP: usize = 46 * 1024;
+
+/// Stack of the second core, which runs the network task: the radio, the
+/// TCP/IP stack and TLS. mbedtls's handshake is the deepest user. Lives in
+/// the reclaimed memory with [`RECLAIMED_HEAP`]; `stack::report` shows its
+/// deepest use, so the size can be measured, not guessed.
+const NET_STACK: usize = 24 * 1024;
+
+#[esp_hal::ram(reclaimed)]
+static mut NET_CORE_STACK: core::mem::MaybeUninit<esp_hal::system::Stack<NET_STACK>> =
+    core::mem::MaybeUninit::uninit();
+
 // The ESP-IDF bootloader identifies an app by this descriptor. Without it the
 // image still links, but flashing tools reject it.
 //
@@ -3226,7 +3243,8 @@ async fn main(spawner: Spawner) {
     // The heap is a static, so it comes out of the stack: `esp-hal` places
     // the stack between the end of `.bss` and the top of DRAM. Check the
     // stack size, not the heap size, to know whether the box still boots.
-    esp_alloc::heap_allocator!(size: RADIO_HEAP);
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: RECLAIMED_HEAP);
+    esp_alloc::heap_allocator!(size: RADIO_HEAP - RECLAIMED_HEAP);
 
     let timg0 = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
@@ -3303,7 +3321,29 @@ async fn main(spawner: Spawner) {
         .await
     }
 
-    spawner.spawn(net(p.WIFI, p.SHA, p.RSA, p.AES).unwrap());
+    // The network runs on the second core, so its work (Wi-Fi receive,
+    // TCP/IP, TLS decryption) cannot hold up the media loop on this one.
+    // esp-radio pins its driver task to the core that brings the radio up,
+    // which `net` does, so the driver moves too.
+    //
+    // Everything the two cores share is an atomic or behind a critical
+    // section, which is a spinlock across cores on the S3.
+    {
+        let (wifi, sha, rsa, aes) = (p.WIFI, p.SHA, p.RSA, p.AES);
+        // SAFETY: taken once, here, and never touched again by this core.
+        // `Stack` is itself only uninitialized memory, so writing a fresh
+        // one costs nothing and makes the cell initialized.
+        let stack = unsafe { (*(&raw mut NET_CORE_STACK)).write(esp_hal::system::Stack::new()) };
+        stack::paint_net(stack);
+        esp_rtos::start_second_core(p.CPU_CTRL, p.FROM_CPU_INTR1, stack, move || {
+            static EXECUTOR: static_cell::StaticCell<esp_rtos::embassy::Executor> =
+                static_cell::StaticCell::new();
+            EXECUTOR
+                .init(esp_rtos::embassy::Executor::new())
+                .run(move |spawner| spawner.spawn(net(wifi, sha, rsa, aes).unwrap()));
+        });
+        esp_println::println!("teddiebox: net runs on the second core");
+    }
 
     // One task per ear, each waiting on its pin's edge: the GPIO hardware
     // latches a press until it is read, which a 2 ms poll could not
