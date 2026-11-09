@@ -70,15 +70,15 @@ async function load() {
     if (!cards.some(c => c.ruid === ruid)) cards.push({ ruid, tonie: "", source: "", tracks: 0, ...s });
   }
   if (!cards.length) { box.innerHTML = '<p class="empty">No cards yet. Tap one on the box.</p>'; return; }
-  // A card being edited keeps its element, so a redraw never eats typing.
+  // A form being edited is kept as it is, so a redraw never eats typing;
+  // the rest of its card (status, progress) still refreshes.
   const editing = {};
   for (const f of box.querySelectorAll("form")) {
     const inputs = [...f.querySelectorAll("input")];
-    if (inputs.includes(document.activeElement) || inputs.some(i => i.value !== i.defaultValue)) editing[f.dataset.ruid] = f.closest(".card");
+    if (inputs.includes(document.activeElement) || inputs.some(i => i.value !== i.defaultValue)) editing[f.dataset.ruid] = f;
   }
   box.innerHTML = "";
   for (const c of cards) {
-    if (editing[c.ruid]) { box.appendChild(editing[c.ruid]); continue; }
     const el = document.createElement("div");
     el.className = "card";
     const state = c.busy ? `<span class="meta">rendering… ${esc(describe(c.progress))}</span>`
@@ -99,6 +99,7 @@ async function load() {
         ${c.url ? `<button type="button" data-render="${esc(c.ruid)}" ${c.busy ? "disabled" : ""}>Render again</button>` : ""}
         ${c.url ? `<button type="button" data-clear="${esc(c.ruid)}">Remove</button>` : ""}
       </form>`;
+    if (editing[c.ruid]) el.querySelector("form").replaceWith(editing[c.ruid]);
     box.appendChild(el);
   }
 }
